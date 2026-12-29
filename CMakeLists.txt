@@ -9,7 +9,7 @@ include(${BOREALIS_LIBRARY}/cmake/toolchain.cmake)
 project(SwitchIPTV CXX C)
 
 set(PROJECT_AUTHOR "SwitchIPTV contributors")
-set(PROJECT_VERSION_STRING "0.2.0")
+set(PROJECT_VERSION_STRING "0.3.0")
 set(PROJECT_ICON ${CMAKE_CURRENT_SOURCE_DIR}/icon-iptvswitch.jpg)
 set(BOREALIS_RESOURCES ${BOREALIS_DIR}/resources)
 set(APP_RESOURCES ${CMAKE_CURRENT_SOURCE_DIR}/resources)

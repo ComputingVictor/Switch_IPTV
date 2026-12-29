@@ -14,7 +14,7 @@ BOREALIS_PATH ?= external/borealis
 USE_BOREALIS ?= 0
 APP_TITLE   := SwitchIPTV
 APP_AUTHOR  := SwitchIPTV contributors
-APP_VERSION := 0.2.0
+APP_VERSION := 0.3.0
 APP_ICON    := $(TOPDIR)/icon-iptvswitch.jpg
 
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
@@ -49,8 +49,7 @@ export DEPSDIR := $(TOPDIR)/$(BUILD)
 CFILES := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(TOPDIR)/$(dir)/*.c)))
 CPPFILES := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(TOPDIR)/$(dir)/*.cpp)))
 ifeq ($(USE_BOREALIS),1)
-APP_CPPFILES := $(notdir $(wildcard $(TOPDIR)/source/*.cpp))
-CPPFILES := $(filter-out $(filter-out borealis_main.cpp,$(APP_CPPFILES)),$(CPPFILES))
+CPPFILES := $(filter-out main.cpp,$(CPPFILES))
 CFILES := $(filter-out $(notdir $(wildcard $(TOPDIR)/source/*.c)),$(CFILES))
 else
 CPPFILES := $(filter-out borealis_main.cpp,$(CPPFILES))

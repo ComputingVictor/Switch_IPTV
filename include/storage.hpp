@@ -12,6 +12,15 @@ struct Settings {
     std::string epg_source;
     std::vector<std::string> additional_sources;
     std::set<std::string> hidden_groups;
+
+    // Optional Xtream Codes account credentials (alternative or primary source).
+    std::string xtream_server;
+    std::string xtream_username;
+    std::string xtream_password;
+
+    bool has_xtream_account() const {
+        return !xtream_server.empty() && !xtream_username.empty() && !xtream_password.empty();
+    }
 };
 
 class Storage {

@@ -1,5 +1,5 @@
-#include "http_client.hpp"
 #include "epg.hpp"
+#include "http_client.hpp"
 #include "logo_cache.hpp"
 #include "player.hpp"
 #include "playlist.hpp"
@@ -8,11 +8,14 @@
 
 #include <SDL2/SDL.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __SWITCH__
@@ -21,6 +24,25 @@
 
 using namespace switchiptv;
 
+static std::string to_lower_copy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+static std::string format_time(double seconds) {
+    if (!std::isfinite(seconds) || seconds < 0.0) seconds = 0.0;
+    const long total = static_cast<long>(seconds);
+    const long h = total / 3600;
+    const long m = (total % 3600) / 60;
+    const long s = total % 60;
+    char buf[32];
+    if (h > 0) std::snprintf(buf, sizeof(buf), "%ld:%02ld:%02ld", h, m, s);
+    else std::snprintf(buf, sizeof(buf), "%02ld:%02ld", m, s);
+    return buf;
+}
+
 static void draw_gradient(SDL_Renderer* renderer, SDL_Color top, SDL_Color bottom) {
     for (int y = 0; y < 720; ++y) {
         const float t = static_cast<float>(y) / 719.0f;
@@ -28,7 +50,6 @@ static void draw_gradient(SDL_Renderer* renderer, SDL_Color top, SDL_Color botto
         SDL_SetRenderDrawColor(renderer, mix(top.r, bottom.r), mix(top.g, bottom.g), mix(top.b, bottom.b), 255);
         SDL_RenderDrawLine(renderer, 0, y, 1279, y);
     }
-
 }
 
 static void draw_card(SDL_Renderer* renderer, const SDL_Rect& rect, SDL_Color fill, SDL_Color border) {
@@ -81,34 +102,71 @@ static std::string read_source(const std::string& raw_source) {
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
-static bool load_playlist(const Settings& settings, Playlist& playlist, std::string& error) {
+static bool load_playlist(const Settings& settings, Playlist& playlist, XtreamSource& active_xtream, std::string& error) {
     playlist = {};
+    active_xtream = {};
     error.clear();
-    if (settings.playlist_source.empty()) {
+
+    XtreamSource xtream;
+    bool has_xtream = false;
+    if (settings.has_xtream_account()) {
+        xtream = XtreamParser::normalize_account(settings.xtream_server, settings.xtream_username, settings.xtream_password);
+        has_xtream = xtream.valid();
+    } else if (!settings.playlist_source.empty()) {
+        has_xtream = XtreamParser::parse_source(settings.playlist_source, xtream);
+    }
+
+    if (!has_xtream && settings.playlist_source.empty()) {
         error = "NO PLAYLIST. PRESS X TO ADD ONE";
         return false;
     }
+
     try {
-        const auto load_one = [&](const std::string& source, const std::string& name) {
-            XtreamSource xtream;
-            if ((source.rfind("xtream://", 0) == 0 || source.find('@') != std::string::npos) &&
-                XtreamParser::parse_source(source, xtream)) {
-                std::string password_parameter = "pass";
-                password_parameter += "word";
-                const std::string api = xtream.base_url + "/player_api.php?username=" + xtream.username +
-                    "&" + password_parameter + "=" + xtream.password + "&action=get_live_streams";
-                auto part = XtreamParser::parse_live(HttpClient{}.get(api), xtream, name);
-                playlist.channels.insert(playlist.channels.end(), part.channels.begin(), part.channels.end());
-                return;
-            }
-            auto part = M3uParser::parse(read_source(source), name);
-            if (playlist.epg_url.empty()) playlist.epg_url = part.epg_url;
-            playlist.channels.insert(playlist.channels.end(), part.channels.begin(), part.channels.end());
+        auto load_xtream_all = [&](const XtreamSource& src, const std::string& name) {
+            active_xtream = src;
+            std::unordered_map<std::string, std::string> live_cats, vod_cats, series_cats;
+            try { live_cats = XtreamParser::parse_categories(HttpClient{}.get(src.api_url("get_live_categories"), 20)); } catch (...) {}
+            auto live = XtreamParser::parse_live(HttpClient{}.get(src.api_url("get_live_streams"), 35), src, name, live_cats);
+            if (playlist.epg_url.empty()) playlist.epg_url = live.epg_url;
+            playlist.channels.insert(playlist.channels.end(), live.channels.begin(), live.channels.end());
+            try {
+                vod_cats = XtreamParser::parse_categories(HttpClient{}.get(src.api_url("get_vod_categories"), 20));
+                auto vod = XtreamParser::parse_vod(HttpClient{}.get(src.api_url("get_vod_streams"), 35), src, name, vod_cats);
+                for (auto& ch : vod.channels) {
+                    ch.group = ch.group.empty() ? "MOVIES" : ("MOVIES - " + ch.group);
+                    playlist.channels.push_back(std::move(ch));
+                }
+            } catch (...) {}
+            try {
+                series_cats = XtreamParser::parse_categories(HttpClient{}.get(src.api_url("get_series_categories"), 20));
+                auto series = XtreamParser::parse_series(HttpClient{}.get(src.api_url("get_series"), 35), src, name, series_cats);
+                for (auto& ch : series.channels) {
+                    ch.group = ch.group.empty() ? "SERIES" : ("SERIES - " + ch.group);
+                    playlist.channels.push_back(std::move(ch));
+                }
+            } catch (...) {}
         };
-        load_one(settings.playlist_source, settings.playlist_name);
-        for (const auto& source : settings.additional_sources) load_one(source, settings.playlist_name);
+
+        if (has_xtream) {
+            load_xtream_all(xtream, settings.playlist_name);
+        } else {
+            const auto load_one = [&](const std::string& source, const std::string& name) {
+                XtreamSource x;
+                if (XtreamParser::parse_source(source, x)) {
+                    load_xtream_all(x, name);
+                    return;
+                }
+                auto part = M3uParser::parse(read_source(source), name);
+                if (playlist.epg_url.empty()) playlist.epg_url = part.epg_url;
+                playlist.channels.insert(playlist.channels.end(), part.channels.begin(), part.channels.end());
+            };
+            load_one(settings.playlist_source, settings.playlist_name);
+            for (const auto& source : settings.additional_sources) load_one(source, settings.playlist_name);
+        }
         if (playlist.channels.empty()) error = "THE PLAYLIST CONTAINS NO CHANNELS";
-    } catch (const std::exception& e) { error = e.what(); }
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
     return !playlist.channels.empty();
 }
 
@@ -117,9 +175,9 @@ static bool request_playlist_source(const std::string& initial, std::string& out
     SwkbdConfig keyboard;
     if (R_FAILED(swkbdCreate(&keyboard, 0))) return false;
     swkbdConfigMakePresetDefault(&keyboard);
-    swkbdConfigSetHeaderText(&keyboard, "Add IPTV playlist");
-    swkbdConfigSetSubText(&keyboard, "Enter an M3U/M3U8 URL or an sdmc:/ path");
-    swkbdConfigSetGuideText(&keyboard, "https://provider.example/channels.m3u");
+    swkbdConfigSetHeaderText(&keyboard, "Add IPTV playlist or Xtream URL");
+    swkbdConfigSetSubText(&keyboard, "M3U URL, sdmc:/ path, or xtream://host:port/user/pass");
+    swkbdConfigSetGuideText(&keyboard, "xtream://host:8080/user/pass");
     swkbdConfigSetOkButtonText(&keyboard, "Load");
     swkbdConfigSetStringLenMax(&keyboard, 2047);
     if (!initial.empty()) swkbdConfigSetInitialText(&keyboard, initial.c_str());
@@ -169,16 +227,17 @@ static std::vector<std::string> playlist_categories(const Playlist& playlist,
 }
 
 static std::vector<std::size_t> visible_channels(const Playlist& playlist,
-                                                  const std::set<std::string>& favorites,
-                                                  const std::string& category,
-                                                  const std::set<std::string>& hidden_groups,
-                                                  const std::string& search) {
+                                                 const std::set<std::string>& favorites,
+                                                 const std::string& category,
+                                                 const std::set<std::string>& hidden_groups,
+                                                 const std::string& search) {
     std::vector<std::size_t> result;
+    const std::string query = to_lower_copy(search);
     for (std::size_t i = 0; i < playlist.channels.size(); ++i) {
         const auto& channel = playlist.channels[i];
         const std::string group = channel.group.empty() ? "UNCATEGORIZED" : channel.group;
         if (hidden_groups.count(group)) continue;
-        if (!search.empty() && channel.name.find(search) == std::string::npos) continue;
+        if (!query.empty() && to_lower_copy(channel.name).find(query) == std::string::npos) continue;
         if (category == "ALL" || (category == "FAVORITES" && favorites.count(channel.url)) || category == group)
             result.push_back(i);
     }
@@ -214,23 +273,34 @@ int main(int argc, char** argv) {
 #endif
         return 2;
     }
-    // All UI coordinates use 1280x720. SDL scales this logical canvas to the
-    // complete physical output (720p handheld or 1080p docked).
     SDL_RenderSetLogicalSize(renderer, 1280, 720);
     SDL_RenderSetIntegerScale(renderer, SDL_FALSE);
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+
     Playlist playlist;
+    XtreamSource active_xtream;
     std::string error;
-    if (!socket_ready && (settings.playlist_source.rfind("http://", 0) == 0 || settings.playlist_source.rfind("https://", 0) == 0))
+    if (!socket_ready && (settings.has_xtream_account() ||
+        settings.playlist_source.rfind("http://", 0) == 0 ||
+        settings.playlist_source.rfind("https://", 0) == 0 ||
+        settings.playlist_source.rfind("xtream", 0) == 0))
         error = "COULD NOT INITIALIZE SWITCH NETWORKING";
     else
-        load_playlist(settings, playlist, error);
+        load_playlist(settings, playlist, active_xtream, error);
+
     auto favorites = storage.load_favorites();
     std::size_t selected = 0;
     std::size_t category_index = 0;
     std::string search;
     std::string playing_name;
     Uint64 osd_until = 0;
+
+    // Optional inline episode view when user selects an Xtream series in SDL fallback UI.
+    bool viewing_episodes = false;
+    std::string active_series_title;
+    std::vector<Channel> active_episodes;
+    std::size_t selected_episode = 0;
+
     auto categories = playlist_categories(playlist, settings.hidden_groups);
     auto visible = visible_channels(playlist, favorites, categories[category_index], settings.hidden_groups, search);
     auto refresh_view = [&]() {
@@ -240,14 +310,16 @@ int main(int argc, char** argv) {
         if (visible.empty()) selected = 0;
         else if (selected >= visible.size()) selected = visible.size() - 1;
     };
+
     bool running = true;
     {
     Player player(renderer);
     LogoCache logos(renderer);
     EpgGuide epg;
-    epg.load_async(playlist.epg_url);
+    epg.load_async(settings.epg_source.empty() ? playlist.epg_url : settings.epg_source);
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i)) SDL_GameControllerOpen(i);
+
     while (running) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -255,27 +327,55 @@ int main(int argc, char** argv) {
             if (e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_KEYDOWN) {
                 int key = e.type == SDL_KEYDOWN ? e.key.keysym.sym : -1;
                 int button = e.type == SDL_CONTROLLERBUTTONDOWN ? e.cbutton.button : -1;
-                // SDL nombra los botones por disposicion Xbox; en Switch las letras fisicas estan cruzadas.
                 const bool switch_a = button == SDL_CONTROLLER_BUTTON_B;
                 const bool switch_b = button == SDL_CONTROLLER_BUTTON_A;
                 const bool switch_x = button == SDL_CONTROLLER_BUTTON_Y;
                 const bool switch_y = button == SDL_CONTROLLER_BUTTON_X;
                 const bool switch_plus = button == SDL_CONTROLLER_BUTTON_START;
                 const bool switch_minus = button == SDL_CONTROLLER_BUTTON_BACK;
+
                 if (key == SDLK_ESCAPE || switch_b) {
-                    if (player.active()) player.stop(); else running = false;
+                    if (player.active()) player.stop();
+                    else if (viewing_episodes) { viewing_episodes = false; active_episodes.clear(); }
+                    else running = false;
                 } else if (player.active() && switch_plus) {
                     osd_until = SDL_GetTicks64() + 5000;
-                } else if (player.active() && !visible.empty() &&
-                           (key == SDLK_DOWN || button == SDL_CONTROLLER_BUTTON_DPAD_DOWN ||
-                            key == SDLK_UP || button == SDL_CONTROLLER_BUTTON_DPAD_UP)) {
+                } else if (player.active() && player.seekable() &&
+                           (key == SDLK_LEFT || button == SDL_CONTROLLER_BUTTON_DPAD_LEFT)) {
+                    player.seek_relative(-15.0); osd_until = SDL_GetTicks64() + 4000;
+                } else if (player.active() && player.seekable() &&
+                           (key == SDLK_RIGHT || button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) {
+                    player.seek_relative(15.0); osd_until = SDL_GetTicks64() + 4000;
+                } else if (player.active() && (key == SDLK_DOWN || button == SDL_CONTROLLER_BUTTON_DPAD_DOWN ||
+                                               key == SDLK_UP || button == SDL_CONTROLLER_BUTTON_DPAD_UP)) {
                     const bool down = key == SDLK_DOWN || button == SDL_CONTROLLER_BUTTON_DPAD_DOWN;
-                    selected = down ? (selected + 1) % visible.size() :
-                        (selected + visible.size() - 1) % visible.size();
-                    const auto& channel = playlist.channels[visible[selected]];
-                    playing_name = channel.name;
-                    player.load(channel.url, channel.user_agent, channel.referrer);
-                    osd_until = SDL_GetTicks64() + 4000;
+                    if (viewing_episodes && !active_episodes.empty()) {
+                        selected_episode = down ? (selected_episode + 1) % active_episodes.size()
+                                                : (selected_episode + active_episodes.size() - 1) % active_episodes.size();
+                        const auto& ep = active_episodes[selected_episode];
+                        playing_name = ep.name;
+                        player.load(ep.url, ep.user_agent, ep.referrer, true);
+                        osd_until = SDL_GetTicks64() + 4000;
+                    } else if (!visible.empty()) {
+                        selected = down ? (selected + 1) % visible.size() : (selected + visible.size() - 1) % visible.size();
+                        const auto& ch = playlist.channels[visible[selected]];
+                        if (ch.kind != MediaKind::Series) {
+                            playing_name = ch.name;
+                            player.load(ch.url, ch.user_agent, ch.referrer, ch.is_vod());
+                            osd_until = SDL_GetTicks64() + 4000;
+                        }
+                    }
+                } else if (!player.active() && viewing_episodes) {
+                    if (!active_episodes.empty() && (key == SDLK_DOWN || button == SDL_CONTROLLER_BUTTON_DPAD_DOWN)) {
+                        selected_episode = (selected_episode + 1) % active_episodes.size();
+                    } else if (!active_episodes.empty() && (key == SDLK_UP || button == SDL_CONTROLLER_BUTTON_DPAD_UP)) {
+                        selected_episode = (selected_episode + active_episodes.size() - 1) % active_episodes.size();
+                    } else if (!active_episodes.empty() && (key == SDLK_RETURN || switch_a)) {
+                        const auto& ep = active_episodes[selected_episode];
+                        playing_name = ep.name;
+                        player.load(ep.url, ep.user_agent, ep.referrer, true);
+                        osd_until = SDL_GetTicks64() + 5000;
+                    }
                 } else if (!player.active() && !visible.empty() && (key == SDLK_DOWN || button == SDL_CONTROLLER_BUTTON_DPAD_DOWN)) {
                     selected = (selected + 1) % visible.size();
                 } else if (!player.active() && !visible.empty() && (key == SDLK_UP || button == SDL_CONTROLLER_BUTTON_DPAD_UP)) {
@@ -303,28 +403,52 @@ int main(int argc, char** argv) {
                 } else if (!player.active() && (key == SDLK_x || switch_x)) {
                     std::string source;
                     if (request_playlist_source(settings.playlist_source, source)) {
-                        settings.playlist_source = clean_source(source);
+                        const std::string cleaned = clean_source(source);
+                        XtreamSource parsed;
+                        if (XtreamParser::parse_source(cleaned, parsed)) {
+                            settings.xtream_server = parsed.base_url;
+                            settings.xtream_username = parsed.username;
+                            settings.xtream_password = parsed.password;
+                            settings.playlist_source.clear();
+                        } else {
+                            settings.playlist_source = cleaned;
+                            settings.xtream_server.clear();
+                            settings.xtream_username.clear();
+                            settings.xtream_password.clear();
+                        }
                         storage.save_settings(settings);
-                        if (!socket_ready && (settings.playlist_source.rfind("http://", 0) == 0 || settings.playlist_source.rfind("https://", 0) == 0))
-                            error = "COULD NOT INITIALIZE SWITCH NETWORKING";
-                        else
-                            load_playlist(settings, playlist, error);
-                        selected = 0;
-                        category_index = 0;
-                        refresh_view();
-                        epg.load_async(playlist.epg_url);
+                        load_playlist(settings, playlist, active_xtream, error);
+                        selected = 0; category_index = 0; refresh_view();
+                        epg.load_async(settings.epg_source.empty() ? playlist.epg_url : settings.epg_source);
                     }
                 } else if (!player.active() && (key == SDLK_f || switch_minus)) {
                     std::string query;
                     if (request_search(query)) {
                         search = clean_source(query);
-                        selected = 0;
-                        refresh_view();
+                        selected = 0; refresh_view();
                     }
                 } else if (!visible.empty() && (key == SDLK_RETURN || switch_a)) {
                     const auto& ch = playlist.channels[visible[selected]];
-                    playing_name = ch.name; player.load(ch.url, ch.user_agent, ch.referrer);
-                    osd_until = SDL_GetTicks64() + 5000;
+                    if (ch.kind == MediaKind::Series && active_xtream.valid()) {
+                        try {
+                            const std::string json = HttpClient{}.get(
+                                active_xtream.api_url("get_series_info", "series_id=" + url_encode(ch.series_id)), 30);
+                            const auto info = XtreamParser::parse_series_info(json, active_xtream, ch.name);
+                            active_episodes.clear();
+                            for (const auto& s : info.seasons) {
+                                for (const auto& ep : s.episodes) active_episodes.push_back(ep);
+                            }
+                            active_series_title = info.title.empty() ? ch.name : info.title;
+                            selected_episode = 0;
+                            viewing_episodes = true;
+                        } catch (const std::exception& ex) {
+                            error = ex.what();
+                        }
+                    } else {
+                        playing_name = ch.name;
+                        player.load(ch.url, ch.user_agent, ch.referrer, ch.is_vod());
+                        osd_until = SDL_GetTicks64() + 5000;
+                    }
                 } else if (!visible.empty() && (key == SDLK_y || switch_y)) {
                     const auto& url = playlist.channels[visible[selected]].url;
                     if (favorites.erase(url) == 0) favorites.insert(url);
@@ -332,13 +456,14 @@ int main(int argc, char** argv) {
                     refresh_view();
                 }
             }
-            if (e.type == SDL_FINGERDOWN && !visible.empty() && e.tfinger.x > 0.25f && e.tfinger.y > 0.15f) {
+            if (e.type == SDL_FINGERDOWN && !visible.empty() && !viewing_episodes && e.tfinger.x > 0.25f && e.tfinger.y > 0.15f) {
                 const std::size_t first = selected > 5 ? selected - 5 : 0;
                 const int row = static_cast<int>((e.tfinger.y * 720.0f - 116.0f) / 49.0f);
                 if (row >= 0 && first + static_cast<std::size_t>(row) < visible.size())
                     selected = first + static_cast<std::size_t>(row);
             }
         }
+
         SDL_SetRenderDrawColor(renderer, 8, 11, 19, 255); SDL_RenderClear(renderer);
         if (player.active()) {
             SDL_Rect video_area{0, 0, 1280, 720};
@@ -355,9 +480,13 @@ int main(int argc, char** argv) {
                 SDL_SetRenderDrawColor(renderer, 5, 10, 18, 220); SDL_RenderFillRect(renderer, &osd);
                 std::string title = playing_name; if (title.size() > 52) title.resize(52);
                 draw_text(renderer, 28, 620, title, 3, SDL_Color{245, 248, 252, 255});
-                draw_text(renderer, 28, 652, player.paused() ? "PAUSED" : "PLAYING", 2,
+                std::string state_text = player.paused() ? "PAUSED" : "PLAYING";
+                if (player.seekable() && player.duration_seconds() > 0.0) {
+                    state_text += "  " + format_time(player.position_seconds()) + " / " + format_time(player.duration_seconds());
+                }
+                draw_text(renderer, 28, 652, state_text, 2,
                           player.paused() ? SDL_Color{255, 194, 74, 255} : SDL_Color{82, 214, 133, 255});
-                int x = 290;
+                int x = 350;
                 x += draw_button_hint(renderer, x, 635, "A", player.paused() ? "Resume" : "Pause", SDL_Color{52, 170, 92, 255});
                 x += draw_button_hint(renderer, x, 635, "X", "Audio: " + player.audio_track(), SDL_Color{45, 132, 210, 255});
                 x += draw_button_hint(renderer, x, 635, "Y", "Subs: " + player.subtitle_track(), SDL_Color{221, 177, 43, 255});
@@ -366,32 +495,37 @@ int main(int argc, char** argv) {
                     player.aspect() == Player::Aspect::FourByThree ? "4:3" : "Fill";
                 x += draw_button_hint(renderer, x, 635, "R", "Aspect: " + std::string(aspect_name), SDL_Color{132, 91, 202, 255});
                 draw_button_hint(renderer, std::min(x, 1150), 635, "B", "Back", SDL_Color{205, 66, 74, 255});
-                SDL_Rect channel_osd{900, 44, 350, 500};
-                SDL_SetRenderDrawColor(renderer, 5, 10, 18, 235); SDL_RenderFillRect(renderer, &channel_osd);
-                draw_text(renderer, 924, 68, "CHANNELS", 2, SDL_Color{150, 203, 255, 255});
-                const std::size_t channel_first = selected > 4 ? selected - 4 : 0;
-                for (std::size_t pos = channel_first; pos < visible.size() && pos < channel_first + 8; ++pos) {
-                    const auto& channel = playlist.channels[visible[pos]];
-                    SDL_Rect row{914, 98 + static_cast<int>(pos - channel_first) * 49, 322, 42};
-                    SDL_SetRenderDrawColor(renderer, pos == selected ? 24 : 17, pos == selected ? 112 : 27,
-                                           pos == selected ? 196 : 43, 255);
-                    SDL_RenderFillRect(renderer, &row);
-                    std::string name = channel.name; if (name.size() > 27) name.resize(27);
-                    draw_text(renderer, 928, row.y + 12, name, 2, SDL_Color{245, 248, 252, 255});
-                }
+            }
+        } else if (viewing_episodes) {
+            draw_gradient(renderer, SDL_Color{12, 20, 38, 255}, SDL_Color{7, 10, 18, 255});
+            draw_text(renderer, 34, 24, active_series_title.substr(0, 48), 4, SDL_Color{244, 248, 255, 255});
+            draw_text(renderer, 34, 66, std::to_string(active_episodes.size()) + " EPISODES   (A: PLAY   B: BACK)", 2, SDL_Color{82, 181, 255, 255});
+            const std::size_t first = selected_episode > 5 ? selected_episode - 5 : 0;
+            for (std::size_t pos = first; pos < active_episodes.size() && pos < first + 11; ++pos) {
+                const auto& ep = active_episodes[pos];
+                SDL_Rect row{34, 116 + static_cast<int>(pos - first) * 52, 1212, 46};
+                const bool focused = pos == selected_episode;
+                draw_card(renderer, row,
+                          focused ? SDL_Color{22, 111, 198, 255} : SDL_Color{22, 31, 47, 255},
+                          focused ? SDL_Color{91, 195, 255, 255} : SDL_Color{35, 49, 70, 255});
+                char prefix[24];
+                std::snprintf(prefix, sizeof(prefix), "S%02dE%02d ", ep.season_number, ep.episode_number);
+                std::string label = std::string(prefix) + ep.name;
+                if (label.size() > 64) label.resize(64);
+                draw_text(renderer, row.x + 18, row.y + 13, label, 2, SDL_Color{245, 248, 252, 255});
             }
         } else if (!playlist.channels.empty()) {
             draw_gradient(renderer, SDL_Color{12, 20, 38, 255}, SDL_Color{7, 10, 18, 255});
             SDL_SetRenderDrawColor(renderer, 22, 118, 210, 255);
             SDL_Rect accent{0, 0, 9, 720}; SDL_RenderFillRect(renderer, &accent);
             draw_text(renderer, 34, 20, "SWITCH IPTV", 4, SDL_Color{244, 248, 255, 255});
-            draw_text(renderer, 34, 60, "YOUR TV. YOUR CHANNELS.", 2, SDL_Color{82, 181, 255, 255});
+            draw_text(renderer, 34, 60, "LIVE TV, MOVIES & SERIES", 2, SDL_Color{82, 181, 255, 255});
             int hint_x = 604;
             hint_x += draw_shoulder_hint(renderer, hint_x, 27, "Category");
             hint_x += draw_button_hint(renderer, hint_x, 27, "A", "Play", SDL_Color{52, 170, 92, 255});
             hint_x += draw_button_hint(renderer, hint_x, 27, "Y", "Favorite", SDL_Color{221, 177, 43, 255});
             hint_x += draw_button_hint(renderer, hint_x, 27, "-", "Search", SDL_Color{132, 91, 202, 255});
-            draw_button_hint(renderer, hint_x, 27, "X", "Playlist", SDL_Color{45, 132, 210, 255});
+            draw_button_hint(renderer, hint_x, 27, "X", "Source", SDL_Color{45, 132, 210, 255});
 
             SDL_Rect sidebar{22, 104, 292, 592};
             draw_card(renderer, sidebar, SDL_Color{18, 27, 43, 255}, SDL_Color{38, 54, 78, 255});
@@ -411,11 +545,11 @@ int main(int argc, char** argv) {
                           i == category_index ? SDL_Color{255, 255, 255, 255} : SDL_Color{174, 187, 207, 255});
             }
 
-            std::string heading = categories[category_index] + "  " + std::to_string(visible.size()) + " CHANNELS";
+            std::string heading = categories[category_index] + "  " + std::to_string(visible.size()) + " ITEMS";
             if (heading.size() > 55) heading.resize(55);
             draw_text(renderer, 344, 111, heading, 3, SDL_Color{235, 242, 252, 255});
             if (visible.empty())
-                draw_text(renderer, 344, 190, "NO CHANNELS IN THIS CATEGORY", 2, SDL_Color{170, 180, 195, 255});
+                draw_text(renderer, 344, 190, "NO ITEMS IN THIS CATEGORY", 2, SDL_Color{170, 180, 195, 255});
             const int row_h = 49;
             const std::size_t first = selected > 5 ? selected - 5 : 0;
             for (std::size_t pos = first; pos < visible.size() && pos < first + 11; ++pos) {
@@ -437,18 +571,24 @@ int main(int argc, char** argv) {
                 }
                 std::string label = channel.name;
                 if (label.size() > 43) label.resize(43);
-                draw_text(renderer, row.x + 56, row.y + 11, label, 3, SDL_Color{245, 248, 252, 255});
-                std::string current_program = epg.now(channel.tvg_id);
-                if (current_program.empty() && epg.loading()) current_program = "Loading guide...";
-                if (current_program.size() > 72) current_program.resize(72);
-                if (!current_program.empty())
-                    draw_text(renderer, row.x + 57, row.y + 30, current_program, 1, SDL_Color{150, 174, 201, 255});
-                const std::string next_program = epg.next(channel.tvg_id);
-                if (!next_program.empty() && !focused) {
-                    std::string next = "NEXT: " + next_program;
-                    if (next.size() > 72) next.resize(72);
-                    draw_text(renderer, row.x + 57, row.y + 30, next, 1, SDL_Color{127, 147, 173, 255});
+                draw_text(renderer, row.x + 56, row.y + 10, label, 3, SDL_Color{245, 248, 252, 255});
+
+                std::string subline;
+                if (channel.kind == MediaKind::Live) {
+                    subline = epg.now(channel.tvg_id);
+                    if (subline.empty() && epg.loading()) subline = "Loading guide...";
+                    const std::string next_program = epg.next(channel.tvg_id);
+                    if (!next_program.empty() && !subline.empty()) subline += " | NEXT: " + next_program;
+                    else if (!next_program.empty()) subline = "NEXT: " + next_program;
+                } else if (channel.kind == MediaKind::Series) {
+                    subline = "SERIES - PRESS A FOR EPISODES";
+                } else if (channel.kind == MediaKind::Movie) {
+                    subline = channel.rating.empty() ? "MOVIE" : ("MOVIE  RATING " + channel.rating);
                 }
+                if (subline.size() > 74) subline.resize(74);
+                if (!subline.empty())
+                    draw_text(renderer, row.x + 57, row.y + 30, subline, 1, SDL_Color{150, 174, 201, 255});
+
                 if (favorites.count(channel.url))
                     draw_text(renderer, row.x + row.w - 36, row.y + 13, "*", 3, SDL_Color{255, 204, 79, 255});
             }
@@ -473,13 +613,14 @@ int main(int argc, char** argv) {
             if (!settings.playlist_source.empty())
                 draw_text(renderer, 210, 385, ("PLAYLIST: " + settings.playlist_source).substr(0, 72), 2,
                           SDL_Color{255, 220, 220, 255});
-            draw_button_hint(renderer, 210, 415, "X", "ADD OR CHANGE PLAYLIST", SDL_Color{45, 132, 210, 255});
+            draw_button_hint(renderer, 210, 415, "X", "ADD PLAYLIST OR XTREAM", SDL_Color{45, 132, 210, 255});
         }
         SDL_RenderPresent(renderer);
     }
     }
     SDL_DestroyRenderer(renderer); SDL_DestroyWindow(window); SDL_Quit();
 #ifdef __SWITCH__
+    appletSetMediaPlaybackState(false);
     if (socket_ready) socketExit();
 #endif
     return 0;
