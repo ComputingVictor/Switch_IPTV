@@ -1,0 +1,114 @@
+name: Build & Release SwitchIPTV
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag name to publish a GitHub Release (e.g. v0.3.0). Leave empty for build artifact only.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  host-tests:
+    name: Host Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev zlib1g-dev
+
+      - name: Run host tests
+        run: ./scripts/test-host.sh
+
+  build-switch:
+    name: Build SwitchIPTV.nro
+    needs: host-tests
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Switch portlibs and build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake zip pkg-config
+          dkp-pacman -Syu --noconfirm \
+            switch-sdl2 \
+            switch-mesa \
+            switch-libdrm_nouveau \
+            switch-glad \
+            switch-ffmpeg \
+            switch-dav1d \
+            switch-curl \
+            switch-mbedtls \
+            switch-zlib \
+            switch-bzip2 \
+            switch-freetype \
+            switch-harfbuzz \
+            switch-libpng \
+            switch-libjpeg-turbo \
+            switch-pkg-config
+
+      - name: Configure CMake (Borealis + SDL2)
+        run: |
+          cmake -G "Unix Makefiles" -B cmake-build-switch \
+            -DPLATFORM_SWITCH=ON \
+            -DUSE_SDL2=ON \
+            -DBRLS_UNITY_BUILD=OFF \
+            -DCMAKE_DEPENDS_USE_COMPILER=OFF
+
+      - name: Build SwitchIPTV.nro
+        run: cmake --build cmake-build-switch --target SwitchIPTV.nro -j "$(nproc)"
+
+      - name: Package release archive
+        id: package
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            VERSION="${{ inputs.release_tag }}"
+          else
+            VERSION="v0.3.0-${GITHUB_SHA::7}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p dist/switch/SwitchIPTV/config
+          cp cmake-build-switch/SwitchIPTV.nro dist/switch/SwitchIPTV/SwitchIPTV.nro
+          cp config/settings.example.ini dist/switch/SwitchIPTV/config/settings.example.ini
+          cp cmake-build-switch/SwitchIPTV.nro SwitchIPTV.nro
+          (cd dist && zip -r "../SwitchIPTV-${VERSION}.zip" switch)
+          ls -lh SwitchIPTV.nro "SwitchIPTV-${VERSION}.zip"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SwitchIPTV-${{ steps.package.outputs.version }}
+          path: |
+            SwitchIPTV.nro
+            SwitchIPTV-${{ steps.package.outputs.version }}.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package.outputs.version }}
+          name: SwitchIPTV ${{ steps.package.outputs.version }}
+          generate_release_notes: true
+          files: |
+            SwitchIPTV.nro
+            SwitchIPTV-${{ steps.package.outputs.version }}.zip
