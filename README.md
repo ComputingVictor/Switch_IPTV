@@ -8,17 +8,18 @@
   A controller-first IPTV player for Nintendo Switch with a clean, TV-friendly interface.
 </p>
 
-SwitchIPTV makes it easy to browse and watch channels from your own M3U or M3U8 playlist in handheld mode or on a docked TV.
+SwitchIPTV makes it easy to browse and watch Live TV, Movies (VOD), and Series from your own M3U/M3U8 playlist or Xtream Codes account in handheld mode or on a docked TV.
 
 > SwitchIPTV does not provide channels, playlists, subscriptions, or copyrighted content. Use only streams that you are authorized to access.
 
-## What's new in 0.2.0
+## What's new in 0.3.0
 
-- Added channel search and A-Z/Z-A sorting.
-- Added XMLTV and compressed XMLTV.GZ programme-guide support.
-- Added category switching, favorites, responsive layouts, and improved playback controls.
-- Added audio-track and subtitle selection.
-- Added host-side parser and storage tests for safer releases.
+- Added full **Xtream Codes** account support: Live TV, Movies (VOD), and Series with seasons and episodes.
+- Added in-app guided **Xtream** account setup (Server URL, Username, Password) and automatic XMLTV EPG detection (`xmltv.php`).
+- Added asynchronous library loading so large playlists and Xtream catalogs do not freeze the UI.
+- Added VOD playback seeking (`-15s/+15s`, `-60s/+60s`) with progress bar and elapsed/total duration.
+- Rendered subtitles, playback status/error banners, and working aspect-ratio modes (`Auto`, `16:9`, `4:3`, `Fill`) in the Borealis player.
+- Improved playback sync after pause/resume, thread-safe HTTP client initialization, O(1) EPG lookups, and logo caching.
 
 ## Screenshots
 
@@ -29,21 +30,22 @@ SwitchIPTV makes it easy to browse and watch channels from your own M3U or M3U8 
 
 ## Features
 
-- Remote and local M3U/M3U8 playlists
-- Channel categories and favorites
-- Channel search
-- Alphabetical sorting in A-Z or Z-A order
-- Channel logos from playlist metadata
-- XMLTV programme guide support, including compressed `.xml.gz` guides
+- **Xtream Codes accounts** with Live TV, Movies (VOD), and Series (seasons & episodes)
+- Remote and local M3U/M3U8 playlists (including multi-source setups)
+- Live TV, Movies, Series, Categories, and unified Favorites
+- Case-insensitive search and A-Z / Z-A sorting
+- Channel logos and movie/series posters with in-memory caching
+- XMLTV programme guide support, including compressed `.xml.gz` guides and automatic Xtream EPG
 - Current and next programme information
 - Full-screen video playback with stereo audio
-- Fast channel switching without leaving the player
-- Multiple audio-track and subtitle selection
+- VOD seeking (`±15s` / `±60s`) and progress bar for Movies and Series episodes
+- Fast channel / episode switching without leaving the player
+- Multiple audio-track and subtitle selection with on-screen subtitle rendering
 - Auto, 16:9, 4:3, and Fill aspect modes
 - Nintendo Switch software keyboard support
 - Controller and touch-screen navigation
 - Responsive handheld and docked-TV layouts
-- Persistent playlist, EPG, and favorite settings
+- Persistent playlist, Xtream account, EPG, and favorite settings
 
 ## Installation
 
@@ -51,7 +53,7 @@ SwitchIPTV makes it easy to browse and watch channels from your own M3U or M3U8 
 2. Create `/switch/SwitchIPTV/` on the SD card.
 3. Copy `SwitchIPTV.nro` into that directory.
 4. Start SwitchIPTV from the Homebrew Menu.
-5. Select **Add playlist** or press **X**, then enter your M3U/M3U8 URL or a local `sdmc:/` path.
+5. Select **Xtream** or **M3U** (or press **X**) to configure your source.
 
 The final layout should be:
 
@@ -59,57 +61,77 @@ The final layout should be:
 /switch/SwitchIPTV/SwitchIPTV.nro
 ```
 
-## Playlist and EPG setup
+## Playlist, Xtream Codes, and EPG setup
 
-Playlists can be added directly inside the application. Both HTTP(S) URLs and local files are supported:
+### Xtream Codes account
+
+Select **Xtream** (or press **X** and choose **Xtream Account**), then enter:
+
+1. Server URL (for example `http://provider.example:8080`, or paste a full `xtream://host:port/user/pass`, `get.php?...`, or `player_api.php?...` URL)
+2. Username
+3. Password
+
+SwitchIPTV automatically loads Live TV, Movies, Series (with seasons and episodes), category names, and the server's XMLTV guide (`xmltv.php`) unless you specify a custom EPG URL.
+
+### M3U / M3U8 playlist
+
+Select **M3U** (or press **X** and choose **M3U Playlist**) and enter an HTTP(S) URL or a local `sdmc:/` path:
 
 ```text
 https://provider.example/channels.m3u
 sdmc:/playlists/channels.m3u
 ```
 
-To use an external programme guide, select **EPG** and enter an XMLTV or XMLTV.GZ URL. SwitchIPTV also detects the guide URL from supported M3U playlist metadata.
+### Manual configuration (`settings.ini`)
 
 Advanced users may create `/switch/SwitchIPTV/config/settings.ini`:
 
 ```ini
+# M3U mode
 playlist_source=https://provider.example/channels.m3u
 playlist_name=My IPTV
 epg_source=https://provider.example/guide.xml.gz
 hidden_groups=Adult,Radio
+
+# Or Xtream Codes mode
+xtream_server=http://provider.example:8080
+xtream_username=your_username
+xtream_password=your_password
 ```
 
 Do not publish playlist URLs or configuration files containing account credentials.
 
 ## Controls
 
-### Channel browser
+### Library browser
 
 | Control | Action |
 | --- | --- |
 | D-pad / Left Stick | Navigate the interface |
-| A | Select or play a channel |
+| A | Play channel/movie or open series episodes |
 | B | Go back |
-| X | Add or change the playlist |
+| X | Choose source (Xtream Account or M3U Playlist) |
 | Y | Add or remove a favorite |
-| Minus | Search channels |
-| + | Refresh the playlist |
-| L / R | Change category |
+| Minus | Search current section |
+| + | Refresh library |
+| L / R | Change category (or change season inside a series) |
 
 ### Player
 
 | Control | Action |
 | --- | --- |
 | A | Pause or resume |
-| B | Return to the channel browser |
-| D-pad Up / Down | Previous or next channel |
-| L / R | Previous or next channel |
+| B | Return to the browser |
+| D-pad Up / Down | Previous or next channel / episode |
+| L / R | Previous or next channel / episode |
+| D-pad Left / Right | Seek `-15s` / `+15s` (VOD) · Cycle aspect ratio on Right (Live TV) |
+| ZL / ZR | Seek `-60s` / `+60s` (VOD) |
+| Minus | Change aspect ratio (`Auto`, `16:9`, `4:3`, `Fill`) |
 | X | Change audio track |
 | Y | Change subtitle track |
-| D-pad Right | Change aspect ratio |
 | + | Show playback controls |
 
-Playback controls disappear automatically after three seconds.
+Playback controls disappear automatically after a few seconds.
 
 ## Building from source
 
@@ -139,9 +161,23 @@ cmake --build cmake-build-switch --target SwitchIPTV.nro -j 2
 
 The resulting file is `cmake-build-switch/SwitchIPTV.nro`.
 
+### Running host tests
+
+On macOS / Linux:
+
+```sh
+./scripts/test-host.sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+.\scripts\test-host.ps1
+```
+
 ## Privacy
 
-SwitchIPTV stores its settings and favorites locally on the SD card. Playlist, guide, logo, and stream requests are sent directly to the URLs configured by the user.
+SwitchIPTV stores its settings and favorites locally on the SD card. Playlist, Xtream API, guide, logo, and stream requests are sent directly to the URLs configured by the user.
 
 ## Credits
 
